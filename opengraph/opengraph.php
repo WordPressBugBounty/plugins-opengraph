@@ -5,7 +5,7 @@
  * Description: Adds Open Graph metadata to your posts and pages so that they look great when shared on social networks.
  * Author: Will Norris & Matthias Pfefferle
  * Author URI: https://github.com/pfefferle/wordpress-opengraph
- * Version: 3.0.1
+ * Version: 3.1.0
  * License: Apache License, Version 2.0
  * License URI: https://www.apache.org/licenses/LICENSE-2.0.html
  * Requires at least: 6.2
@@ -44,9 +44,7 @@ function opengraph_add_prefix( $output ) {
 	$prefix_str = implode(
 		' ',
 		array_map(
-			function ( $k, $v ) {
-				return $k . ': ' . $v;
-			},
+			fn( $k, $v ) => $k . ': ' . $v,
 			array_keys( $prefixes ),
 			$prefixes
 		)
@@ -123,12 +121,12 @@ function opengraph_metadata() {
 		'fediverse' => array(
 			'fediverse',
 			array(
-				'creator' => array(),
+				'creator' => '',
 			),
 		),
 	);
 
-	foreach ( $namespaces as $namespace => list( $filter_prefix, $properties ) ) {
+	foreach ( $namespaces as $namespace => [ $filter_prefix, $properties ] ) {
 		foreach ( $properties as $property => $default ) {
 			/**
 			 * Filter a single metadata property.
@@ -145,6 +143,9 @@ function opengraph_metadata() {
 			$metadata[ "$namespace:$property" ] = apply_filters( "{$filter_prefix}_{$property}", $default, $metadata );
 		}
 	}
+
+	// Cap the images after all callbacks ran, so later ones can not exceed the maximum.
+	$metadata['og:image'] = array_slice( array_unique( array_filter( (array) $metadata['og:image'] ) ), 0, opengraph_max_images() );
 
 	/**
 	 * Filter the Open Graph metadata.
@@ -216,9 +217,8 @@ function opengraph_default_title( $title ) {
 		if ( empty( $title ) ) {
 			$title = opengraph_default_description( null, 5 );
 		}
-	} elseif ( is_author() ) {
-		$author = get_queried_object();
-		$title  = $author->display_name;
+	} elseif ( is_author() && get_queried_object() instanceof WP_User ) {
+		$title = get_queried_object()->display_name;
 	} elseif ( ( is_category() || is_tag() ) && single_term_title( '', false ) ) {
 		$title = single_term_title( '', false );
 	} elseif ( is_archive() && get_post_format() ) {
@@ -239,17 +239,19 @@ function opengraph_default_title( $title ) {
  * @return string The type.
  */
 function opengraph_default_type( $type = '' ) {
-	if ( empty( $type ) ) {
-		if ( is_singular( array( 'post', 'page' ) ) ) {
-			$type = 'article';
-		} elseif ( is_author() ) {
-			$type = 'profile';
-		} else {
-			$type = 'website';
-		}
+	if ( $type ) {
+		return $type;
 	}
 
-	return $type;
+	if ( is_singular( array( 'post', 'page' ) ) ) {
+		return 'article';
+	}
+
+	if ( is_author() ) {
+		return 'profile';
+	}
+
+	return 'website';
 }
 
 
@@ -269,9 +271,7 @@ function opengraph_default_image( $image = array() ) {
 		return array( get_avatar_url( get_queried_object_id(), array( 'size' => 512 ) ) );
 	}
 
-	$max_images = opengraph_max_images();
-	$limit      = $max_images - count( $image );
-
+	$limit   = opengraph_max_images() - count( $image );
 	$post_id = get_queried_object_id();
 
 	if ( is_singular() && ! post_password_required( $post_id ) && $limit > 0 ) {
@@ -280,9 +280,7 @@ function opengraph_default_image( $image = array() ) {
 		}
 	}
 
-	$image = array_values( array_unique( array_filter( $image ) ) );
-
-	return array_slice( $image, 0, $max_images );
+	return array_values( array_unique( array_filter( $image ) ) );
 }
 
 
@@ -325,7 +323,7 @@ function opengraph_image_ids( $post_id, $limit ) {
 	$ids = array();
 
 	foreach ( $sources as $source ) {
-		foreach ( call_user_func( $source, $post_id ) as $id ) {
+		foreach ( $source( $post_id ) as $id ) {
 			$id = (int) $id;
 
 			// Skip duplicates and anything that is not an image attachment,
@@ -431,25 +429,27 @@ function opengraph_image_tag_to_id( $tags ) {
  */
 function opengraph_attachment_url_to_id( $src ) {
 	$img_id = attachment_url_to_postid( $src );
-
-	if ( 0 === $img_id ) {
-		$src    = strtok( $src, '?' );
-		$img_id = attachment_url_to_postid( $src );
+	if ( $img_id ) {
+		return $img_id;
 	}
 
-	if ( 0 === $img_id ) {
-		$src = preg_replace( '/-(?:\d+x\d+)(\.[a-zA-Z]+)$/', '$1', $src, 1, $count );
-		if ( $count > 0 ) {
-			$img_id = attachment_url_to_postid( $src );
+	if ( str_contains( $src, '?' ) ) {
+		$src    = strtok( $src, '?' );
+		$img_id = attachment_url_to_postid( $src );
+		if ( $img_id ) {
+			return $img_id;
 		}
 	}
 
-	if ( 0 === $img_id ) {
-		$src    = preg_replace( '/(\.[a-zA-Z]+)$/', '-scaled$1', $src );
+	$src = preg_replace( '/-(?:\d+x\d+)(\.[a-zA-Z]+)$/', '$1', $src, 1, $count );
+	if ( $count > 0 ) {
 		$img_id = attachment_url_to_postid( $src );
+		if ( $img_id ) {
+			return $img_id;
+		}
 	}
 
-	return $img_id;
+	return attachment_url_to_postid( preg_replace( '/(\.[a-zA-Z]+)$/', '-scaled$1', $src ) );
 }
 
 
@@ -471,6 +471,7 @@ function opengraph_attached_image_ids( $post_id ) {
 			'order'          => 'ASC',
 			'orderby'        => 'menu_order ID',
 			'posts_per_page' => opengraph_max_images(),
+			'no_found_rows'  => true,
 		)
 	);
 
@@ -489,36 +490,26 @@ function opengraph_fallback_image( $image = array() ) {
 		return $image;
 	}
 
-	$max_images = opengraph_max_images();
-
 	// Try site icon.
-	if ( has_site_icon() ) {
-		$image[] = get_site_icon_url( 512 );
+	$site_icon = get_site_icon_url( 512 );
+	if ( $site_icon ) {
+		return array( $site_icon );
 	}
 
 	// Try custom logo second.
-	if ( empty( $image ) ) {
-		$custom_logo = wp_get_attachment_image_url( get_theme_mod( 'custom_logo' ), 'large' );
-		if ( $custom_logo ) {
-			$image[] = $custom_logo;
-		}
+	$custom_logo = wp_get_attachment_image_url( get_theme_mod( 'custom_logo' ), 'large' );
+	if ( $custom_logo ) {
+		return array( $custom_logo );
 	}
 
 	// Try header images.
-	if ( empty( $image ) ) {
-		if ( is_random_header_image() ) {
-			foreach ( get_uploaded_header_images() as $header_image ) {
-				$image[] = $header_image['url'];
-				if ( count( $image ) >= $max_images ) {
-					break;
-				}
-			}
-		} elseif ( get_header_image() ) {
-			$image[] = get_header_image();
-		}
+	if ( is_random_header_image() ) {
+		return array_unique( array_column( get_uploaded_header_images(), 'url' ) );
 	}
 
-	return array_unique( $image );
+	$header_image = get_header_image();
+
+	return $header_image ? array( $header_image ) : array();
 }
 
 /**
@@ -606,12 +597,13 @@ function opengraph_default_sitename( $name = '' ) {
  * Default description property, using the excerpt or content for posts, or the
  * bloginfo description.
  *
- * @param string $description The current description.
- * @param int    $length      The maximum length of the description.
+ * @param string   $description The current description.
+ * @param int|null $length      The maximum number of words. Defaults to the
+ *                              `excerpt_length` filter.
  *
  * @return string The description.
  */
-function opengraph_default_description( $description = '', $length = 55 ) {
+function opengraph_default_description( $description = '', $length = null ) {
 	if ( $description ) {
 		return $description;
 	}
@@ -626,8 +618,7 @@ function opengraph_default_description( $description = '', $length = 55 ) {
 			$description = opengraph_page_teaser( $post );
 		}
 	} elseif ( is_author() ) {
-		$id          = get_queried_object_id();
-		$description = get_user_meta( $id, 'description', true );
+		$description = get_user_meta( get_queried_object_id(), 'description', true );
 	} elseif ( ( is_category() || is_tag() ) && term_description() ) {
 		$description = term_description();
 	} elseif ( is_archive() && get_the_archive_description() ) {
@@ -673,11 +664,7 @@ function opengraph_page_teaser( $post ) {
  * @return string The locale.
  */
 function opengraph_default_locale( $locale = '' ) {
-	if ( empty( $locale ) ) {
-		$locale = get_locale();
-	}
-
-	return $locale;
+	return $locale ? $locale : get_locale();
 }
 
 
@@ -687,7 +674,8 @@ function opengraph_default_locale( $locale = '' ) {
  * Twitter takes the image from `og:image`, so the card type only depends on
  * whether a singular post has one: `summary_large_image` if it does,
  * `summary` otherwise. Fallback images (site icon, logo, header) are not
- * the post's own images and look better in a small card.
+ * the post's own images and look better in a small card, so the card is only
+ * large if at least one image is not a fallback image.
  *
  * @param string $card     The current card type.
  * @param array  $metadata The metadata collected so far, including `og:image`.
@@ -699,11 +687,7 @@ function twitter_default_card( $card = '', $metadata = array() ) {
 		return $card;
 	}
 
-	if ( ! is_singular() || empty( $metadata['og:image'] ) ) {
-		return 'summary';
-	}
-
-	if ( opengraph_fallback_image() === $metadata['og:image'] ) {
+	if ( ! is_singular() || empty( $metadata['og:image'] ) || ! array_diff( (array) $metadata['og:image'], opengraph_fallback_image() ) ) {
 		return 'summary';
 	}
 
@@ -743,14 +727,10 @@ function twitter_default_creator( $creator = '' ) {
 
 	$twitter = opengraph_queried_author_meta( 'twitter' );
 
-	if ( ! $twitter ) {
-		return $creator;
-	}
-
 	// Check if twitter-account matches "http://twitter.com/username".
 	if ( preg_match( '/^http:\/\/twitter\.com\/(#!\/)?(\w+)/i', $twitter, $matches ) ) {
 		$creator = '@' . $matches[2];
-	} elseif ( preg_match( '/^@?(\w+)$/i', $twitter, $matches ) ) { // Check if twitter-account matches "(@)username".
+	} elseif ( preg_match( '/^@?(\w+)$/', $twitter, $matches ) ) { // Check if twitter-account matches "(@)username".
 		$creator = '@' . $matches[1];
 	}
 
@@ -768,6 +748,10 @@ function twitter_default_creator( $creator = '' ) {
  * @return string The creator.
  */
 function fediverse_default_creator( $creator = '' ) {
+	if ( $creator ) {
+		return $creator;
+	}
+
 	$webfinger = opengraph_queried_author_meta( 'fediverse' );
 
 	if ( ! $webfinger ) {
@@ -812,7 +796,7 @@ add_action( 'wp_head', 'opengraph_meta_tags' );
 
 
 /**
- * Include profile metadata for author pages.
+ * Include profile metadata for author pages with the `profile` type.
  *
  * @link http://ogp.me/#type_profile
  *
@@ -821,7 +805,7 @@ add_action( 'wp_head', 'opengraph_meta_tags' );
  * @return array The updated metadata.
  */
 function opengraph_profile_metadata( $metadata ) {
-	if ( is_author() ) {
+	if ( is_author() && 'profile' === ( $metadata['og:type'] ?? '' ) ) {
 		$id = get_queried_object_id();
 
 		$metadata['profile:first_name'] = get_the_author_meta( 'first_name', $id );
@@ -834,7 +818,7 @@ function opengraph_profile_metadata( $metadata ) {
 
 
 /**
- * Include article metadata for posts and pages.
+ * Include article metadata for singular views with the `article` type.
  *
  * @link http://ogp.me/#type_article
  *
@@ -843,7 +827,7 @@ function opengraph_profile_metadata( $metadata ) {
  * @return array The updated metadata.
  */
 function opengraph_article_metadata( $metadata ) {
-	if ( ! is_singular() ) {
+	if ( ! is_singular() || 'article' !== ( $metadata['og:type'] ?? '' ) ) {
 		return $metadata;
 	}
 
@@ -913,16 +897,20 @@ add_filter( 'site_icon_image_sizes', 'opengraph_site_icon_image_sizes' );
  * Helper function to trim text using the same default values for length and
  * 'more' text as wp_trim_excerpt.
  *
- * @param string $text The text to trim.
- * @param int    $length The maximum number of words to include.
+ * @param string   $text   The text to trim.
+ * @param int|null $length The maximum number of words to include. Defaults to
+ *                         the `excerpt_length` filter, an explicit length is kept.
  *
  * @return string The trimmed text.
  */
-function opengraph_trim_text( $text, $length = 55 ) {
-	$excerpt_length = apply_filters( 'excerpt_length', $length );
-	$excerpt_more   = apply_filters( 'excerpt_more', ' [...]' );
+function opengraph_trim_text( $text, $length = null ) {
+	if ( null === $length ) {
+		$length = apply_filters( 'excerpt_length', 55 );
+	}
 
-	return wp_trim_words( $text, $excerpt_length, $excerpt_more );
+	$excerpt_more = apply_filters( 'excerpt_more', ' [...]' );
+
+	return wp_trim_words( $text, $length, $excerpt_more );
 }
 
 /**
